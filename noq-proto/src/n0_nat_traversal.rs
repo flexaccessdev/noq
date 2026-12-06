@@ -273,6 +273,21 @@ impl State {
         }
     }
 
+    /// Takes a ready probe off the queue without sending it.
+    ///
+    /// For an address the endpoint came to leave out after its probe was queued.
+    pub(crate) fn drop_probe(&mut self, remote: IpPort) {
+        match self {
+            Self::NotNegotiated => (),
+            Self::ClientSide(state) => {
+                state.pending_probes.remove(&remote);
+            }
+            Self::ServerSide(state) => {
+                state.pending_probes.remove(&remote);
+            }
+        }
+    }
+
     /// Re-queues probes that have not yet succeeded or reached 0 remaining retries.
     ///
     /// After calling [`Self::retry_delay`] must be checked.

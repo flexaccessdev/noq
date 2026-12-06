@@ -2367,6 +2367,118 @@ fn nat_traversal_server_skips_address() -> TestResult {
     Ok(())
 }
 
+/// A pair with a second link that has no firewall on it, as between two endpoints of one
+/// VPN, and each side's address on that link offered for NAT traversal. A probe on that
+/// link arrives whether or not the other side has reached out.
+///
+/// Returns the pair with the client's and the server's address on the link.
+fn pair_with_open_second_link(
+    skip: Option<(crate::Side, crate::NatTraversalSkip)>,
+) -> TestResult<(ConnPair, SocketAddr, SocketAddr)> {
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal();
+    if let Some((side, skip)) = skip {
+        builder = builder.skip_nat_traversal(side, skip);
+    }
+    let mut pair = builder.connect();
+
+    let routing = pair.routes.as_basic();
+    let (client_addr, server_addr) = (routing.client_addr, routing.server_addr);
+    let mut client_link = client_addr;
+    client_link.set_port(client_addr.port() + 1);
+    let mut server_link = server_addr;
+    server_link.set_port(server_addr.port() + 1);
+    pair.routes = ManyToManyRouting::simple_symmetric(
+        [client_addr, client_link],
+        [server_addr, server_link],
+    )
+    .into();
+
+    pair.add_nat_traversal_address(Server, server_link)?;
+    pair.add_nat_traversal_address(Client, client_link)?;
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    while pair.poll(Server).is_some() {}
+    Ok((pair, client_link, server_link))
+}
+
+/// Whether either side has a path event that says a path was established.
+fn path_established(pair: &mut ConnPair) -> bool {
+    let mut established = false;
+    for side in [Client, Server] {
+        while let Some(event) = pair.poll(side) {
+            established |= matches!(event, Event::Path(PathEvent::Established { .. }));
+        }
+    }
+    established
+}
+
+/// The control for the two tests below: over a link without a firewall a round opens
+/// a path.
+#[test]
+fn nat_traversal_open_link_opens_path() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, _client_link, server_link) = pair_with_open_second_link(None)?;
+    assert_eq!(pair.initiate_nat_traversal_round(Client)?, vec![server_link]);
+    pair.drive();
+    assert!(path_established(&mut pair));
+    Ok(())
+}
+
+/// An address the client comes to leave out after a round queued its probe is not sent
+/// that probe, nor its retries.
+#[test]
+fn nat_traversal_skip_applies_to_queued_probe() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = subscribe();
+    let skipping = Arc::new(AtomicBool::new(false));
+    let skip = {
+        let skipping = skipping.clone();
+        Arc::new(move |_remote| skipping.load(Ordering::Relaxed))
+    };
+    let (mut pair, _client_link, server_link) =
+        pair_with_open_second_link(Some((Client, skip)))?;
+    let challenges_before = pair.stats(Client).frame_tx.path_challenge;
+    assert_eq!(pair.initiate_nat_traversal_round(Client)?, vec![server_link]);
+    skipping.store(true, Ordering::Relaxed);
+    pair.drive();
+    assert_eq!(
+        pair.stats(Client).frame_tx.path_challenge,
+        challenges_before,
+        "a queued probe was sent to a skipped address"
+    );
+    assert!(!path_established(&mut pair));
+    Ok(())
+}
+
+/// An address the client comes to leave out after its probe was sent gets no path when
+/// the response arrives.
+#[test]
+fn nat_traversal_skip_applies_to_late_response() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = subscribe();
+    let skipping = Arc::new(AtomicBool::new(false));
+    let skip = {
+        let skipping = skipping.clone();
+        Arc::new(move |_remote| skipping.load(Ordering::Relaxed))
+    };
+    let (mut pair, _client_link, server_link) =
+        pair_with_open_second_link(Some((Client, skip)))?;
+    let challenges_before = pair.stats(Client).frame_tx.path_challenge;
+    assert_eq!(pair.initiate_nat_traversal_round(Client)?, vec![server_link]);
+    // Until the probe has left the client: its response is still to come.
+    while pair.stats(Client).frame_tx.path_challenge == challenges_before {
+        assert!(pair.step(), "the client never sent its probe");
+    }
+    skipping.store(true, Ordering::Relaxed);
+    pair.drive();
+    assert!(!path_established(&mut pair));
+    Ok(())
+}
+
 /// Test that a PATH_CHALLENGE is added to a PATH_RESPONSE for NAT traversal.
 #[test]
 fn test_simple_nat_traversal_challenge_with_response() -> TestResult {

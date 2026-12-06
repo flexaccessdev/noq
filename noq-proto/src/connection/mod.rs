@@ -2169,7 +2169,15 @@ impl Connection {
         buf: &mut Vec<u8>,
         path_id: PathId,
     ) -> Option<Transmit> {
-        let remote = self.n0_nat_traversal.next_probe_addr()?;
+        // The endpoint may leave an address out since the round queued its probe.
+        let remote = loop {
+            let remote = self.n0_nat_traversal.next_probe_addr()?;
+            if !self.endpoint_config.skips_nat_traversal(remote.into()) {
+                break remote;
+            }
+            trace!(dst = ?remote, "not sending NAT probe to an address the endpoint skips");
+            self.n0_nat_traversal.drop_probe(remote);
+        };
 
         if !self.paths.get(&path_id)?.data.validated {
             // Path is not usable for probing
@@ -5779,6 +5787,11 @@ impl Connection {
             .ok()
             .and_then(|s| s.pop_pending_path_open())
         {
+            // The probe was sent before the endpoint left this address out.
+            if self.endpoint_config.skips_nat_traversal(network_path.remote) {
+                trace!(?network_path, "not opening a path to an address the endpoint skips");
+                continue;
+            }
             match self.open_path_ensure(network_path, PathStatus::Backup, now) {
                 Ok((path_id, already_existed)) => {
                     debug!(

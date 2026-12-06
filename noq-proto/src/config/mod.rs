@@ -80,15 +80,19 @@ impl EndpointConfig {
     /// Remote addresses that take no part in NAT traversal
     ///
     /// `skip` is asked about an address of the remote, with its IP in canonical form (an
-    /// IPv4 address is never IPv4-mapped), each time NAT traversal would send a probe to
-    /// it. For an address it returns `true` for, no probe is sent: a client does not
-    /// probe that address of the server when it starts a round or answers a probe from
-    /// it, and a server does not probe that address of the client when the client asks it
-    /// to reach out. Without a probe of its own to succeed, a client opens no path to the
-    /// address.
+    /// IPv4 address is never IPv4-mapped). For an address it returns `true` for, no probe
+    /// is sent: a client does not probe that address of the server when it starts a round
+    /// or answers a probe from it, and a server does not probe that address of the client
+    /// when the client asks it to reach out. Without a probe of its own to succeed, a
+    /// client opens no path to the address.
+    ///
+    /// The rule is about this endpoint's probes only. A probe the remote sends from such
+    /// an address is answered as any other, so a remote whose own rule does not skip the
+    /// path can still open it.
     ///
     /// `skip` runs with the connection locked, while a packet is handled: it should
-    /// answer quickly. It is asked again every round, so its answer may change.
+    /// answer quickly. Its answer may change: it is asked when a round starts, again
+    /// when each probe is sent, and before a path is opened from a probe's response.
     ///
     /// By default no address is skipped.
     pub fn nat_traversal_skip(&mut self, skip: Option<NatTraversalSkip>) -> &mut Self {
