@@ -612,12 +612,17 @@ impl ConnPairBuilder {
     }
 
     /// Makes one side leave the remote address `addr` out of NAT traversal.
-    pub(super) fn skip_nat_traversal_address(mut self, side: Side, addr: SocketAddr) -> Self {
+    pub(super) fn skip_nat_traversal_address(self, side: Side, addr: SocketAddr) -> Self {
+        self.skip_nat_traversal(side, Arc::new(move |remote| remote == addr))
+    }
+
+    /// Gives one side the rule for the remote addresses it leaves out of NAT traversal.
+    pub(super) fn skip_nat_traversal(mut self, side: Side, skip: crate::NatTraversalSkip) -> Self {
         let cfg = match side {
             Side::Client => &mut self.client_endpoint_cfg,
             Side::Server => &mut self.server_endpoint_cfg,
         };
-        cfg.nat_traversal_skip(Some(Arc::new(move |remote| remote == addr)));
+        cfg.nat_traversal_skip(Some(skip));
         self
     }
 
