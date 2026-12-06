@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     fmt,
-    net::{SocketAddrV4, SocketAddrV6},
+    net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     num::TryFromIntError,
 };
 
@@ -51,7 +51,14 @@ pub struct EndpointConfig {
     pub(crate) min_reset_interval: Duration,
     /// Optional seed to be used internally for random number generation
     pub(crate) rng_seed: Option<[u8; 32]>,
+    /// The remote addresses NAT traversal leaves out, see [`Self::nat_traversal_skip`]
+    pub(crate) nat_traversal_skip: Option<NatTraversalSkip>,
 }
+
+/// Says of a remote address whether NAT traversal leaves it out
+///
+/// See [`EndpointConfig::nat_traversal_skip`].
+pub type NatTraversalSkip = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
 impl EndpointConfig {
     /// Create a default config with a particular `reset_key`
@@ -66,6 +73,34 @@ impl EndpointConfig {
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
+            nat_traversal_skip: None,
+        }
+    }
+
+    /// Remote addresses that take no part in NAT traversal
+    ///
+    /// `skip` is asked about an address of the remote, with its IP in canonical form (an
+    /// IPv4 address is never IPv4-mapped), each time NAT traversal would send a probe to
+    /// it. For an address it returns `true` for, no probe is sent: a client does not
+    /// probe that address of the server when it starts a round or answers a probe from
+    /// it, and a server does not probe that address of the client when the client asks it
+    /// to reach out. Without a probe of its own to succeed, a client opens no path to the
+    /// address.
+    ///
+    /// `skip` runs with the connection locked, while a packet is handled: it should
+    /// answer quickly. It is asked again every round, so its answer may change.
+    ///
+    /// By default no address is skipped.
+    pub fn nat_traversal_skip(&mut self, skip: Option<NatTraversalSkip>) -> &mut Self {
+        self.nat_traversal_skip = skip;
+        self
+    }
+
+    /// Whether NAT traversal leaves the remote address `addr` out
+    pub(crate) fn skips_nat_traversal(&self, addr: SocketAddr) -> bool {
+        match &self.nat_traversal_skip {
+            Some(skip) => skip(SocketAddr::new(addr.ip().to_canonical(), addr.port())),
+            None => false,
         }
     }
 

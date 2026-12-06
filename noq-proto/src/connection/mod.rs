@@ -2121,10 +2121,16 @@ impl Connection {
         // off-path PATH_RESPONSE. No need to schedule any retries for this, if NAT
         // traversal is taking place then this remote already is being probed with
         // retries, this only speeds up a successful traversal.
+        //
+        // Not to a remote the endpoint leaves out of NAT traversal: this challenge
+        // succeeding would open a path to it as much as a probe of our own round would.
         if self
             .find_validated_path_on_network_path(network_path)
             .is_none()
             && self.n0_nat_traversal.client_side().is_ok()
+            && !self
+                .endpoint_config
+                .skips_nat_traversal(network_path.remote)
         {
             let token = self.rng.random();
             let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
@@ -5577,6 +5583,9 @@ impl Connection {
                 }
                 Frame::ReachOut(reach_out) => {
                     let ipv6 = self.is_ipv6();
+                    let skip = self
+                        .endpoint_config
+                        .skips_nat_traversal(SocketAddr::new(reach_out.ip, reach_out.port));
                     let server_state = match self.n0_nat_traversal.server_side_mut() {
                         Ok(state) => state,
                         Err(err) => {
@@ -5588,7 +5597,7 @@ impl Connection {
 
                     let round_before = server_state.current_round();
 
-                    if let Err(err) = server_state.handle_reach_out(reach_out, ipv6) {
+                    if let Err(err) = server_state.handle_reach_out(reach_out, ipv6, skip) {
                         return Err(TransportError::PROTOCOL_VIOLATION(format!(
                             "Nat traversal(REACH_OUT): {err}"
                         )));
@@ -7272,9 +7281,10 @@ impl Connection {
         }
 
         let ipv6 = self.is_ipv6();
+        let endpoint_config = &self.endpoint_config;
         let client_state = self.n0_nat_traversal.client_side_mut()?;
-        let (mut reach_out_frames, probed_addrs) =
-            client_state.initiate_nat_traversal_round(ipv6)?;
+        let (mut reach_out_frames, probed_addrs) = client_state
+            .initiate_nat_traversal_round(ipv6, |addr| endpoint_config.skips_nat_traversal(addr))?;
         if let Some(delay) = self.n0_nat_traversal.retry_delay(self.config.initial_rtt) {
             self.timers.set(
                 Timer::Conn(ConnTimer::NatTraversalProbeRetry),

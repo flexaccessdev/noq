@@ -2292,6 +2292,81 @@ fn test_simple_nat_traveral_opens_path() -> TestResult {
     Ok(())
 }
 
+/// Runs a NAT traversal round between two firewalled endpoints, one of which may leave
+/// the other's address out of NAT traversal. Returns whether the round opened a path.
+fn nat_traversal_round_with_skip(skip: Option<(crate::Side, SocketAddr)>) -> TestResult<bool> {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .with_routes(SimpleFirewallRouting::new());
+    if let Some((side, addr)) = skip {
+        builder = builder.skip_nat_traversal_address(side, addr);
+    }
+    let mut pair = builder.connect();
+
+    pair.add_nat_traversal_address(Server, SimpleFirewallRouting::SERVER_FW_ADDR)?;
+    pair.add_nat_traversal_address(Client, SimpleFirewallRouting::CLIENT_FW_ADDR)?;
+    pair.drive();
+    let event = pair.poll(Client).expect("should have event");
+    assert_matches!(
+        event,
+        Event::NatTraversal(n0_nat_traversal::Event::AddressAdded(_))
+    );
+
+    let challenges_before = pair.stats(Client).frame_tx.path_challenge;
+    let probed = pair.initiate_nat_traversal_round(Client)?;
+    if skip.is_some_and(|(side, _)| side == Client) {
+        assert!(probed.is_empty(), "a skipped address is probed: {probed:?}");
+    } else {
+        assert_eq!(probed, vec![SimpleFirewallRouting::SERVER_FW_ADDR]);
+    }
+    pair.drive();
+
+    if skip.is_some_and(|(side, _)| side == Client) {
+        assert_eq!(
+            pair.stats(Client).frame_tx.path_challenge,
+            challenges_before,
+            "the client sent a challenge, its own or with a response, to a skipped address"
+        );
+    }
+    let client_opened = matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { .. }))
+    );
+    let server_opened = matches!(
+        pair.poll(Server),
+        Some(Event::Path(PathEvent::Established { .. }))
+    );
+    assert_eq!(client_opened, server_opened);
+    Ok(client_opened)
+}
+
+/// The control for the two tests below: without a skipped address the round opens a path.
+#[test]
+fn nat_traversal_without_skip_opens_path() -> TestResult {
+    assert!(nat_traversal_round_with_skip(None)?);
+    Ok(())
+}
+
+/// A client that leaves the server's address out does not probe it, on its own or in
+/// answer to the server's probe, and so opens no path to it.
+#[test]
+fn nat_traversal_client_skips_address() -> TestResult {
+    let skip = (Client, SimpleFirewallRouting::SERVER_FW_ADDR);
+    assert!(!nat_traversal_round_with_skip(Some(skip))?);
+    Ok(())
+}
+
+/// A server that leaves the client's address out does not reach out to it. The client's
+/// probes then never pass the server's firewall, and no path opens.
+#[test]
+fn nat_traversal_server_skips_address() -> TestResult {
+    let skip = (Server, SimpleFirewallRouting::CLIENT_FW_ADDR);
+    assert!(!nat_traversal_round_with_skip(Some(skip))?);
+    Ok(())
+}
+
 /// Test that a PATH_CHALLENGE is added to a PATH_RESPONSE for NAT traversal.
 #[test]
 fn test_simple_nat_traversal_challenge_with_response() -> TestResult {

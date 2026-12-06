@@ -445,6 +445,10 @@ impl ClientState {
     /// IPv4-mapped IPv6 addresses if necessary). Otherwise they're all IPv4 addresses.  See
     /// also [`map_to_local_socket_family`].
     ///
+    /// `skip` is asked about each remote address, in canonical form. One it returns
+    /// `true` for is left out of this round: it is not probed, so no path is opened to
+    /// it. See [`EndpointConfig::nat_traversal_skip`].
+    ///
     /// # Returns
     ///
     /// The REACH_OUT frames that need to be sent to the peer and the probed addresses. The
@@ -453,9 +457,12 @@ impl ClientState {
     ///
     /// If the probed addresses are non-empty the `NatTraversalProbeRetry` timer needs to be
     /// set.
+    ///
+    /// [`EndpointConfig::nat_traversal_skip`]: crate::EndpointConfig::nat_traversal_skip
     pub(crate) fn initiate_nat_traversal_round(
         &mut self,
         ipv6: bool,
+        skip: impl Fn(SocketAddr) -> bool,
     ) -> Result<(PendingReachOutFrames, Vec<SocketAddr>), Error> {
         if self.local_addresses.is_empty() {
             return Err(Error::NotEnoughAddresses);
@@ -470,7 +477,10 @@ impl ClientState {
         self.remote_addresses
             .values_mut()
             .for_each(|(ip_port, state)| {
-                if let Some(ip_port) = ip_port.as_local_socket_family(ipv6) {
+                if skip(ip_port.as_canonical_addr()) {
+                    trace!(%ip_port, "not using NAT candidate the endpoint skips");
+                    *state = ProbeState::Active(0);
+                } else if let Some(ip_port) = ip_port.as_local_socket_family(ipv6) {
                     self.pending_probes.insert(ip_port);
                     *state = ProbeState::Active(MAX_NAT_PROBE_ATTEMPTS - 1);
                 } else {
@@ -785,11 +795,17 @@ impl ServerState {
     /// This might ignore the reach out frame if it belongs to an older round or if the
     /// frame contains an IPv6 address while the local socket is IPv4-only.
     ///
+    /// With `skip`, the frame still starts its round but its address is not probed: the
+    /// endpoint leaves that address out, see [`EndpointConfig::nat_traversal_skip`].
+    ///
     /// If a new round was started, the `NatTraversalProbeRetry` timer needs to be reset.
+    ///
+    /// [`EndpointConfig::nat_traversal_skip`]: crate::EndpointConfig::nat_traversal_skip
     pub(crate) fn handle_reach_out(
         &mut self,
         reach_out: ReachOut,
         ipv6: bool,
+        skip: bool,
     ) -> Result<(), Error> {
         let ReachOut { round, ip, port } = reach_out;
 
@@ -811,8 +827,15 @@ impl ServerState {
         } else if self.remotes.contains_key(&(ip, port)) {
             // Retransmitted frame.
             return Ok(());
+        } else if skip {
+            // Checked before the limit: an address that is not kept does not count
+            // towards it.
         } else if self.remotes.len() >= self.max_remote_addresses {
             return Err(Error::TooManyAddresses);
+        }
+        if skip {
+            trace!(%ip, port, "not probing REACH_OUT address the endpoint skips");
+            return Ok(());
         }
         self.remotes
             .entry((ip, port))
@@ -909,6 +932,7 @@ mod tests {
                     port: 1,
                 },
                 true,
+                false,
             )
             .unwrap();
 
@@ -920,8 +944,25 @@ mod tests {
                     port: 2,
                 },
                 true,
+                false,
             )
             .unwrap();
+
+        // An address the endpoint skips takes no part in the round, and with the round at
+        // its limit of addresses is no error either.
+        state
+            .handle_reach_out(
+                ReachOut {
+                    round: 1u32.into(),
+                    ip: "2.2.2.2".parse().unwrap(),
+                    port: 3,
+                },
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(state.remotes.len(), 2);
+        assert_eq!(state.pending_probes.len(), 2);
 
         dbg!(&state);
         assert_eq!(state.pending_probes.len(), 2);
@@ -1002,6 +1043,7 @@ mod tests {
                 port: remote.port(),
             },
             ipv6,
+            false,
         )?;
 
         let challenges = [1u64, 2, 3, 4, 5, 6, 7];
@@ -1046,7 +1088,8 @@ mod tests {
             ip: remote.ip(),
             port: remote.port(),
         })?;
-        nat.client_side_mut()?.initiate_nat_traversal_round(ipv6)?;
+        nat.client_side_mut()?
+            .initiate_nat_traversal_round(ipv6, |_| false)?;
 
         let challenges = [1u64, 2, 3, 4, 5, 6, 7];
         let delays = [
